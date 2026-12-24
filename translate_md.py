@@ -248,6 +248,7 @@ class MarkdownProcessor:
         r'|(?P<code>`[^`\n]+`)'
         r'|(?P<html></?[^>]+>)'
         r'|(?P<attrs>\{\s*[.:][^}]*\})'
+        r'|(?P<placeholder>\{[^{}\n]*\})'
         r'|(?P<icon>:[\w-]+:)'
         r'|(?P<url>https?://\S+)'
     )
@@ -346,7 +347,7 @@ class MarkdownProcessor:
         return indent + translated, count
 
     def translate_inline(self, text: str):
-        """Translate inline text; URLs, code, images, HTML and mkdocs attributes never reach the engine"""
+        """Translate inline text; URLs, code, images, HTML, mkdocs attributes and {placeholders} never reach the engine"""
         parts = []
         translated_count = 0
         last_pos = 0

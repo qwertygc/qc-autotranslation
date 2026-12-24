@@ -17,6 +17,7 @@ import argparse
 import configparser
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Optional
@@ -224,25 +225,57 @@ def list_available_languages(directory: Path, extensions: list = [".po", ".ts"])
 # ======================
 # TRANSLATION
 # ======================
+# QualCoder placeholders ("{name}") must reach the translated file unchanged.
+# Sent as-is to the engine, their content gets translated too ("{name}" -> "{namn}").
+# They are swapped for opaque sentinels before translation and restored afterwards.
+PLACEHOLDER_RE = re.compile(r'\{[^{}]*\}')
+SENTINEL_START = '\ue000'
+SENTINEL_END = '\ue001'
+
+def protect_placeholders(text: str):
+    """Replace {placeholders} with sentinels. Returns (protected_text, placeholders)."""
+    placeholders = []
+
+    def _replace(match):
+        placeholders.append(match.group(0))
+        return f'{SENTINEL_START}{len(placeholders) - 1}{SENTINEL_END}'
+
+    return PLACEHOLDER_RE.sub(_replace, text), placeholders
+
+def restore_placeholders(text: str, placeholders: list) -> Optional[str]:
+    """Put placeholders back. Returns None if the engine dropped or altered a sentinel."""
+    for index, placeholder in enumerate(placeholders):
+        sentinel = f'{SENTINEL_START}{index}{SENTINEL_END}'
+        if sentinel not in text:
+            return None
+        text = text.replace(sentinel, placeholder)
+    return text
+
 def translate_text(text: str) -> str:
-    """Translate text using the configured provider"""
+    """Translate text using the configured provider, leaving {placeholders} untouched.
+    If a placeholder cannot be restored, the source text is returned unchanged."""
     if not text or not text.strip():
         return text
 
+    protected, placeholders = protect_placeholders(text)
+
     try:
         if PROVIDER == 'deepl':
-            result = deepL_translator.translate_text(text, target_lang=TARGET_LANG)
-            return result.text
+            result = deepL_translator.translate_text(protected, target_lang=TARGET_LANG)
+            translated = result.text
         elif PROVIDER == 'lindat':
-            return translate_with_lindat(text)
+            translated = translate_with_lindat(protected)
         elif PROVIDER == 'apertium':
-            return translate_with_apertium(text)
+            translated = translate_with_apertium(protected)
         else:
             from argostranslate import translate
-            return argos_from_lang.get_translation(argos_to_lang).translate(text)
+            translated = argos_from_lang.get_translation(argos_to_lang).translate(protected)
     except Exception as e:
         print(f"\u26A0 Translation error: {e}")
         return text
+
+    restored = restore_placeholders(translated, placeholders)
+    return restored if restored is not None else text
 
 def translate_with_lindat(text: str) -> str:
     """Translate text using LINDAT API"""
