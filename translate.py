@@ -1,5 +1,5 @@
 """
-Universal translation script for PO and TS files with DeepL, Argostranslate, LINDAT, and Apertium support
+Universal translation script for PO and TS files with DeepL, Argostranslate, LINDAT, Apertium, and Mistral support
 - Translates entries with EMPTY target strings OR non-validated translations (fuzzy/unfinished)
 - Automatically adds standard PO headers to ensure compatibility with Poedit
 - Configuration via config.ini file
@@ -8,7 +8,7 @@ Universal translation script for PO and TS files with DeepL, Argostranslate, LIN
 USAGE:
 1. pip install -r requirements.txt
 2. For Argostranslate: run once `argospm install translate-en_<LANG>` https://www.argosopentech.com/argospm/index/
-3. Configure config.ini with your provider (argostranslate, deepl, lindat, or apertium) and deepl_key if needed
+3. Configure config.ini with your provider (argostranslate, deepl, lindat, apertium, or mistral) and the matching API key if needed
 4. Run: python translate.py --lang fr
    Add --retranslate to force re-translation of ALL entries
    Add --skip-fuzzy to skip entries already marked as fuzzy
@@ -93,16 +93,38 @@ def restore_placeholders(text: str, placeholders: list) -> Optional[str]:
         text = text.replace(sentinel, placeholder)
     return text
 
-def translate_text(text: str) -> str:
+def translate_text(text: str, context: Optional[str] = None) -> str:
     """Translate text using the configured provider, leaving {placeholders} untouched.
-    If a placeholder cannot be restored, the source text is returned unchanged."""
+    If a placeholder cannot be restored, the source text is returned unchanged.
+    The optional context is only used by LLM providers (e.g. Mistral)."""
     if not text or not text.strip():
         return text
 
     protected, placeholders = protect_placeholders(text)
-    translated = translation_common.translate(protected, TARGET_LANG)
+    translated = translation_common.translate(protected, TARGET_LANG, context=context)
     restored = restore_placeholders(translated, placeholders)
     return restored if restored is not None else text
+
+def po_entry_context(entry) -> str:
+    """Build translation context from PO translator/extracted comments and code references"""
+    parts = []
+    if entry.tcomment:
+        parts.append(f"Translator comment: {entry.tcomment}")
+    if entry.comment:
+        parts.append(f"Code comment: {entry.comment}")
+    if entry.occurrences:
+        refs = ', '.join(f'{file}:{line}' if line else file for file, line in entry.occurrences)
+        parts.append(f"Code references: {refs}")
+    return '; '.join(parts)
+
+def ts_message_context(message) -> Optional[str]:
+    """Build translation context from the TS context name (UI section)"""
+    context = message.find_parent('context')
+    if context:
+        name = context.find('name')
+        if name and name.text:
+            return f"UI section: {name.text}"
+    return None
 
 def entry_has_translation(entry) -> bool:
     """Check whether an entry already has a translation (plural-aware)"""
@@ -206,12 +228,13 @@ def process_po_file() -> int:
             # For translation, use the stripped msgid
             text = entry.msgid.strip() if entry.msgid else ""
             if text:
-                new_translation = translate_text(text)
+                context = po_entry_context(entry)
+                new_translation = translate_text(text, context=context)
                 time.sleep(SLEEP_TIME)
                 if new_translation and new_translation != text:
                     if entry.msgid_plural:
                         plural_text = entry.msgid_plural.strip()
-                        new_plural = translate_text(plural_text) if plural_text else new_translation
+                        new_plural = translate_text(plural_text, context=context) if plural_text else new_translation
                         time.sleep(SLEEP_TIME)
                         indices = sorted((str(k) for k in entry.msgstr_plural.keys()), key=int) or ['0', '1']
                         entry.msgstr_plural = {
@@ -236,7 +259,8 @@ def process_po_file() -> int:
     # original POT-Creation-Date, ...) and only refresh what describes this
     # generated file. Defaults guarantee the essentials when the source has none.
     provider = translation_common.CONFIG['provider']
-    provider_name = "DeepL" if provider == 'deepl' else ("LINDAT" if provider == 'lindat' else ("Apertium" if provider == 'apertium' else "Argostranslate"))
+    provider_name = {"deepl": "DeepL", "lindat": "LINDAT", "apertium": "Apertium",
+                     "mistral": "Mistral"}.get(provider, "Argostranslate")
     metadata = {
         "Project-Id-Version": "PACKAGE VERSION",
         "POT-Creation-Date": time.strftime("%Y-%m-%d %H:%M%z"),
@@ -316,7 +340,7 @@ def process_ts_file() -> int:
             if should_translate:
                 text = source_text.strip()
                 if text:
-                    new_translation = translate_text(text)
+                    new_translation = translate_text(text, context=ts_message_context(message))
                     if new_translation and new_translation != text:
                         translation.string = new_translation
                         message['type'] = 'unfinished'  # <-- MARQUE COMME UNFINISHED

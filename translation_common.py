@@ -1,13 +1,14 @@
 """
 Shared translation provider logic for translate.py and translate_md.py.
 
-Supports DeepL, Argostranslate, LINDAT, and Apertium, configured via config.ini.
+Supports DeepL, Argostranslate, LINDAT, Apertium, and Mistral, configured via config.ini.
 Both scripts call configure() at startup (and translate.py again for each
 language) and then rely on init_provider() and translate().
 """
 
 import configparser
 import logging
+from typing import Optional
 
 # Suppress Argostranslate warnings
 logging.getLogger("argostranslate").setLevel(logging.ERROR)
@@ -21,6 +22,16 @@ CONFIG = {
     'deepl_endpoint': 'https://api-free.deepl.com/v2/translate',
     'lindat_endpoint': 'https://lindat.mff.cuni.cz/services/translation/api/v2',
     'apertium_endpoint': 'https://apertium.org/apy/translate',
+    'mistral_key': '',
+    'mistral_model': 'mistral-small-latest',
+    'mistral_endpoint': 'https://api.mistral.ai/v1/chat/completions',
+    'mistral_system_prompt_file': '',
+    'mistral_glossary_file': '',
+    'mistral_examples_file': '',
+    # Loaded from the files above by configure()
+    'mistral_extra': '',
+    'mistral_glossary': '',
+    'mistral_examples': '',
 }
 
 def load_config(config_path: str) -> dict:
@@ -33,11 +44,33 @@ def load_config(config_path: str) -> dict:
         'deepl_endpoint': config.get('translation', 'deepl_endpoint', fallback=CONFIG['deepl_endpoint']).strip(),
         'lindat_endpoint': config.get('translation', 'lindat_endpoint', fallback=CONFIG['lindat_endpoint']).strip(),
         'apertium_endpoint': config.get('translation', 'apertium_endpoint', fallback=CONFIG['apertium_endpoint']).strip(),
+        'mistral_key': config.get('translation', 'mistral_key', fallback='').strip(),
+        'mistral_model': config.get('translation', 'mistral_model', fallback='mistral-small-latest').strip(),
+        'mistral_endpoint': config.get('translation', 'mistral_endpoint', fallback=CONFIG['mistral_endpoint']).strip(),
+        'mistral_system_prompt_file': config.get('translation', 'mistral_system_prompt_file', fallback='').strip(),
+        'mistral_glossary_file': config.get('translation', 'mistral_glossary_file', fallback='').strip(),
+        'mistral_examples_file': config.get('translation', 'mistral_examples_file', fallback='').strip(),
     }
 
 def configure(values: dict) -> None:
     """Update provider settings, e.g. after reloading config.ini for each language"""
     CONFIG.update(values)
+    _load_mistral_prompt_files()
+
+def _load_mistral_prompt_files() -> None:
+    """Load optional Mistral prompt files (extra instructions, glossary, examples)"""
+    for key, file_key in (('mistral_extra', 'mistral_system_prompt_file'),
+                          ('mistral_glossary', 'mistral_glossary_file'),
+                          ('mistral_examples', 'mistral_examples_file')):
+        path = CONFIG.get(file_key, '')
+        CONFIG[key] = ''
+        if not path:
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                CONFIG[key] = f.read().strip()
+        except OSError:
+            print(f"\u26A0 Mistral prompt file not found, ignored: {path}")
 
 # ======================
 # LANGUAGE CODE MAPPING
@@ -64,6 +97,7 @@ argos_to_lang = None
 deepL_translator = None
 lindat_session = None
 apertium_session = None
+mistral_session = None
 
 # ======================
 # PROVIDER INITIALIZATION
@@ -81,6 +115,8 @@ def init_provider(target_lang: str) -> bool:
         return init_lindat(target_lang)
     elif provider == 'apertium':
         return init_apertium(target_lang)
+    elif provider == 'mistral':
+        return init_mistral(target_lang)
     else:
         return init_argos(target_lang)
 
@@ -202,11 +238,41 @@ def init_apertium(target_lang: str) -> bool:
         print(f"\u2717 Apertium init failed: {e}")
         return False
 
+def init_mistral(target_lang: str) -> bool:
+    """Initialize Mistral translation. Returns True if ready, False on failure."""
+    global mistral_session
+    if not CONFIG['mistral_key'] or CONFIG['mistral_key'] == 'None' or CONFIG['mistral_key'] == '':
+        print("\u2717 Mistral API key is required in config.ini (mistral_key)")
+        return False
+
+    try:
+        import requests
+        mistral_session = requests.Session()
+        mistral_session.headers.update({
+            'Authorization': f"Bearer {CONFIG['mistral_key']}",
+            'Content-Type': 'application/json',
+        })
+
+        # Test the connection by listing available models
+        endpoint = CONFIG['mistral_endpoint'].rstrip('/')
+        base = endpoint[:-len('/chat/completions')] if endpoint.endswith('/chat/completions') else endpoint
+        response = mistral_session.get(f"{base}/models", timeout=30)
+        if response.status_code != 200:
+            print(f"\u2717 Mistral API connection failed with status {response.status_code}")
+            return False
+
+        print(f"\u2713 Mistral ready (EN -> {target_lang.upper()}, model {CONFIG['mistral_model']})")
+        return True
+    except Exception as e:
+        print(f"\u2717 Mistral init failed: {e}")
+        return False
+
 # ======================
 # TRANSLATION
 # ======================
-def translate(text: str, target_lang: str) -> str:
-    """Translate text using the configured provider. Returns the source text on error."""
+def translate(text: str, target_lang: str, context: Optional[str] = None) -> str:
+    """Translate text using the configured provider. Returns the source text on error.
+    The optional context (PO comments, TS section, ...) is only used by LLM providers."""
     if not text or not text.strip():
         return text
 
@@ -219,6 +285,8 @@ def translate(text: str, target_lang: str) -> str:
             return translate_with_lindat(text, target_lang)
         elif provider == 'apertium':
             return translate_with_apertium(text, target_lang)
+        elif provider == 'mistral':
+            return translate_with_mistral(text, target_lang, context=context)
         else:
             return argos_from_lang.get_translation(argos_to_lang).translate(text)
     except Exception as e:
@@ -287,4 +355,49 @@ def translate_with_apertium(text: str, target_lang: str) -> str:
         return text
     except json.JSONDecodeError as e:
         print(f"\u26A0 Apertium JSON decode error: {e}")
+        return text
+
+def mistral_system_prompt(target_lang: str) -> str:
+    """Build the Mistral system prompt, including optional instruction,
+    glossary and few-shot example files loaded by configure()"""
+    prompt = (
+        "You are a professional software localization translator.\n"
+        f"Translate the text from English to {target_lang}.\n"
+        "Rules:\n"
+        "- Preserve all placeholders exactly as they are ({name}, {0}, %1, %s, %(name)s, %.2f, etc.). Do not translate or alter them.\n"
+        "- Do not add explanations or quotes. Reply with the translation only."
+    )
+    for key, title in (('mistral_extra', 'Additional instructions'),
+                       ('mistral_glossary', 'Terminology (source = target)'),
+                       ('mistral_examples', 'Examples of correct translations')):
+        content = CONFIG.get(key, '')
+        if content:
+            prompt += f'\n\n{title}:\n{content}'
+    return prompt
+
+def translate_with_mistral(text: str, target_lang: str, context: Optional[str] = None) -> str:
+    """Translate text using Mistral chat completions"""
+    import requests
+
+    user_content = text
+    if context:
+        user_content = f'Context: {context}\n\nText to translate: {text}'
+
+    try:
+        response = mistral_session.post(CONFIG['mistral_endpoint'], json={
+            'model': CONFIG['mistral_model'],
+            'temperature': 0.2,
+            'messages': [
+                {'role': 'system', 'content': mistral_system_prompt(target_lang)},
+                {'role': 'user', 'content': user_content},
+            ],
+        }, timeout=60)
+        response.raise_for_status()
+        data = response.json()
+        return data['choices'][0]['message']['content'].strip()
+    except requests.exceptions.RequestException as e:
+        print(f"\u26A0 Mistral translation error: {e}")
+        return text
+    except (ValueError, KeyError, IndexError) as e:
+        print(f"\u26A0 Mistral API error: {e}")
         return text
