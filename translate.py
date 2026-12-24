@@ -16,7 +16,6 @@ USAGE:
 import argparse
 import configparser
 import logging
-import os
 import re
 import time
 from pathlib import Path
@@ -142,6 +141,11 @@ def init_deepl() -> bool:
 
     try:
         import deepl
+    except ImportError:
+        print("\u2717 DeepL module is not installed (pip install deepl)")
+        exit(1)
+
+    try:
         deepL_translator = deepl.Translator(DEEPL_KEY)
         print(f"\u2713 DeepL ready (EN -> {TARGET_LANG.upper()})")
         return True
@@ -225,10 +229,15 @@ def list_available_languages(directory: Path, extensions: list = [".po", ".ts"])
 # ======================
 # TRANSLATION
 # ======================
-# QualCoder placeholders ("{name}") must reach the translated file unchanged.
+# Placeholders must reach the translated file unchanged.
 # Sent as-is to the engine, their content gets translated too ("{name}" -> "{namn}").
 # They are swapped for opaque sentinels before translation and restored afterwards.
-PLACEHOLDER_RE = re.compile(r'\{[^{}]*\}')
+# Covers QualCoder "{name}"/"{0}", Qt "%1"/"%2" and printf "%s", "%(name)s", "%.2f".
+PLACEHOLDER_RE = re.compile(
+    r'\{[^{}]*\}'
+    r'|%\([^)]+\)\w'
+    r'|%-?\d*(\.\d+)?\w'
+)
 SENTINEL_START = '\ue000'
 SENTINEL_END = '\ue001'
 
@@ -268,7 +277,6 @@ def translate_text(text: str) -> str:
         elif PROVIDER == 'apertium':
             translated = translate_with_apertium(protected)
         else:
-            from argostranslate import translate
             translated = argos_from_lang.get_translation(argos_to_lang).translate(protected)
     except Exception as e:
         print(f"\u26A0 Translation error: {e}")
@@ -368,8 +376,8 @@ def process_po_file() -> int:
     if not PO_INPUT.exists():
         return 0
 
-    # Already translated -> skip this file
-    if PO_OUTPUT.exists():
+    # Already translated -> skip this file (unless re-translation was requested)
+    if PO_OUTPUT.exists() and not RETRANSLATE_ALL:
         print(f"  \u21B7 {PO_OUTPUT.name} already exists in translated/, skipping")
         return 0
 
@@ -478,8 +486,8 @@ def process_ts_file() -> int:
     if not TS_INPUT.exists():
         return 0
 
-    # Already translated -> skip this file
-    if TS_OUTPUT.exists():
+    # Already translated -> skip this file (unless re-translation was requested)
+    if TS_OUTPUT.exists() and not RETRANSLATE_ALL:
         print(f"  \u21B7 {TS_OUTPUT.name} already exists in translated/, skipping")
         return 0
 
@@ -488,12 +496,18 @@ def process_ts_file() -> int:
 
     messages = soup.find_all('message')
     translated_count = 0
+    skipped_tagged = 0
 
     for message in tqdm(messages, desc=f"Processing {TS_INPUT.name}"):
         source = message.find('source')
         translation = message.find('translation')
 
         if source and translation:
+            # Reassigning .string would destroy embedded tags (<x>, <numerusform>, ...)
+            if source.find() is not None or translation.find() is not None:
+                skipped_tagged += 1
+                continue
+
             source_text = source.string
             translation_text = translation.string if translation.string else ""
 
@@ -527,12 +541,19 @@ def process_ts_file() -> int:
         f.write(str(soup))
 
     print(f"  \u2713 Translated {translated_count} strings (marked as unfinished) -> {TS_OUTPUT.name}")
+    if skipped_tagged:
+        print(f"  \u26A0 Skipped {skipped_tagged} entries with embedded tags (manual translation required)")
     return translated_count
 
 # ======================
 # MAIN
 # ======================
 def main() -> None:
+    # Check for conflicts between --all and --lang
+    if args.all and args.lang:
+        print("Error: --all and --lang cannot be used simultaneously. Use either --all or --lang.")
+        return
+
     # If --all is used, ignore --lang and process all languages
     if args.all:
         available_languages = list_available_languages(BASE_DIR)
@@ -546,12 +567,7 @@ def main() -> None:
         print("Please specify a language with --lang or use --all to process all languages.")
         return
 
-    # Check for conflicts between --all and --lang
-    if args.all and args.lang:
-        print("Error: --all and --lang cannot be used simultaneously. Use either --all or --lang.")
-        return
-
-    global TARGET_LANG, PO_INPUT, PO_OUTPUT, TS_INPUT, TS_OUTPUT, PROVIDER
+    global TARGET_LANG, PO_INPUT, PO_OUTPUT, TS_INPUT, TS_OUTPUT, PROVIDER, DEEPL_KEY
 
     for lang in available_languages:
         TARGET_LANG = lang
@@ -575,8 +591,9 @@ def main() -> None:
             continue
 
         # If every existing input file already has its output in translated/, skip the language
-        po_done = (not PO_INPUT.exists()) or PO_OUTPUT.exists()
-        ts_done = (not TS_INPUT.exists()) or TS_OUTPUT.exists()
+        # (unless re-translation was requested)
+        po_done = (not PO_INPUT.exists()) or (PO_OUTPUT.exists() and not RETRANSLATE_ALL)
+        ts_done = (not TS_INPUT.exists()) or (TS_OUTPUT.exists() and not RETRANSLATE_ALL)
         if po_done and ts_done:
             print(f"\u21B7 {TARGET_LANG}: already in translated/, skipping")
             continue

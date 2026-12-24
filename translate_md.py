@@ -88,7 +88,10 @@ def init_argos():
             print(f"Installing EN -> {TARGET_LANG} models...")
             package.update_package_index()
             available = package.get_available_packages()
-            pkg = next(p for p in available if p.from_code == "en" and p.to_code == TARGET_LANG)
+            pkg = next((p for p in available if p.from_code == "en" and p.to_code == TARGET_LANG), None)
+            if pkg is None:
+                print(f"Language pair EN -> {TARGET_LANG} does not exist in Argos")
+                exit(1)
             package.install_package_for_language_pair("en", TARGET_LANG)
             installed_languages = translate.get_installed_languages()
             from_lang = next(l for l in installed_languages if l.code == "en")
@@ -109,6 +112,11 @@ def init_deepl():
 
     try:
         import deepl
+    except ImportError:
+        print("DeepL module is not installed (pip install deepl)")
+        exit(1)
+
+    try:
         deepL_translator = deepl.Translator(DEEPL_KEY)
         print(f"DeepL ready (EN -> {TARGET_LANG.upper()})")
     except deepl.exceptions.AuthorizationException:
@@ -237,11 +245,6 @@ class MarkdownProcessor:
     QUOTE_RE = re.compile(r'^(\s*(?:>\s*)+)(.*)$')
     IMAGE_RE = re.compile(r'!\[([^\]]*)\]\(([^)]*)\)')
     LINK_RE = re.compile(r'\[([^\]]*)\]\(([^)]*)\)')
-    INLINE_CODE_RE = re.compile(r'`[^`\n]+`')
-    HTML_TAG_RE = re.compile(r'</?[^>]+>')
-    MKDOCS_ATTRS_RE = re.compile(r'\{\s*[.:][^}]*\}')
-    ICON_SHORTCODE_RE = re.compile(r':[\w-]+:')
-    BARE_URL_RE = re.compile(r'https?://\S+')
     TOKEN_RE = re.compile(
         r'(?P<image>!\[[^\]]*\]\([^)]*\))'
         r'|(?P<link>\[[^\]]*\]\([^)]*\))'
@@ -309,7 +312,7 @@ class MarkdownProcessor:
 
         stripped = body.strip()
 
-        if stripped in ('---', '***', '___'):
+        if stripped in ('---', '***', '___', '==='):
             return line, 0
 
         tab_match = self.TAB_RE.match(body)
@@ -446,7 +449,15 @@ def process_files():
 
         output_path = get_output_path(input_file, base_output_dir)
 
-        print(f"Processing: {input_file} -> {output_path.relative_to(BASE_DIR)}")
+        if output_path.exists() and not RETRANSLATE_ALL:
+            print(f"  \u21B7 {output_path.name} already exists, skipping (use --retranslate to overwrite)")
+            continue
+
+        try:
+            display_path = output_path.relative_to(BASE_DIR)
+        except ValueError:
+            display_path = output_path
+        print(f"Processing: {input_file} -> {display_path}")
 
         try:
             count = processor.process_file(input_file, output_path)
