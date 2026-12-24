@@ -1,0 +1,290 @@
+"""
+Shared translation provider logic for translate.py and translate_md.py.
+
+Supports DeepL, Argostranslate, LINDAT, and Apertium, configured via config.ini.
+Both scripts call configure() at startup (and translate.py again for each
+language) and then rely on init_provider() and translate().
+"""
+
+import configparser
+import logging
+
+# Suppress Argostranslate warnings
+logging.getLogger("argostranslate").setLevel(logging.ERROR)
+
+# ======================
+# CONFIGURATION
+# ======================
+CONFIG = {
+    'provider': 'argostranslate',
+    'deepl_key': '',
+    'deepl_endpoint': 'https://api-free.deepl.com/v2/translate',
+    'lindat_endpoint': 'https://lindat.mff.cuni.cz/services/translation/api/v2',
+    'apertium_endpoint': 'https://apertium.org/apy/translate',
+}
+
+def load_config(config_path: str) -> dict:
+    """Read config.ini and return provider settings"""
+    config = configparser.ConfigParser()
+    config.read(config_path)
+    return {
+        'provider': config.get('translation', 'provider', fallback='argostranslate').strip().lower(),
+        'deepl_key': config.get('translation', 'deepl_key', fallback='').strip(),
+        'deepl_endpoint': config.get('translation', 'deepl_endpoint', fallback=CONFIG['deepl_endpoint']).strip(),
+        'lindat_endpoint': config.get('translation', 'lindat_endpoint', fallback=CONFIG['lindat_endpoint']).strip(),
+        'apertium_endpoint': config.get('translation', 'apertium_endpoint', fallback=CONFIG['apertium_endpoint']).strip(),
+    }
+
+def configure(values: dict) -> None:
+    """Update provider settings, e.g. after reloading config.ini for each language"""
+    CONFIG.update(values)
+
+# ======================
+# LANGUAGE CODE MAPPING
+# ======================
+# Apertium uses 3-letter language codes, we need to map 2-letter codes
+LANG_CODE_MAP = {
+    'en': 'eng', 'es': 'spa', 'fr': 'fra', 'de': 'deu', 'it': 'ita', 'pt': 'por',
+    'ca': 'cat', 'ru': 'rus', 'nl': 'nld', 'sv': 'swe', 'da': 'dan', 'no': 'nob',
+    'pl': 'pol', 'uk': 'ukr', 'ro': 'ron', 'bg': 'bul', 'hr': 'hrv', 'sl': 'slv',
+    'cs': 'ces', 'sk': 'slk', 'hu': 'hun', 'fi': 'fin', 'et': 'est', 'lv': 'lav',
+    'lt': 'lit', 'el': 'ell', 'tr': 'tur', 'ar': 'ara', 'he': 'heb', 'hi': 'hin',
+    'bn': 'ben', 'ja': 'jpn', 'ko': 'kor', 'zh': 'zho', 'th': 'tha', 'vi': 'vie'
+}
+
+def get_apertium_lang_code(lang_2letter: str) -> str:
+    """Convert 2-letter language code to 3-letter Apertium code"""
+    return LANG_CODE_MAP.get(lang_2letter.lower(), lang_2letter)
+
+# ======================
+# PROVIDER STATE
+# ======================
+argos_from_lang = None
+argos_to_lang = None
+deepL_translator = None
+lindat_session = None
+apertium_session = None
+
+# ======================
+# PROVIDER INITIALIZATION
+# ======================
+# Each init function returns True when ready and False on failure (after
+# printing the reason). Callers decide whether to skip a language or exit.
+
+def init_provider(target_lang: str) -> bool:
+    """Initialize the configured provider. Returns True if ready, False on failure."""
+    provider = CONFIG['provider']
+
+    if provider == 'deepl':
+        return init_deepl(target_lang)
+    elif provider == 'lindat':
+        return init_lindat(target_lang)
+    elif provider == 'apertium':
+        return init_apertium(target_lang)
+    else:
+        return init_argos(target_lang)
+
+def init_argos(target_lang: str) -> bool:
+    """Initialize Argostranslate with EN -> target_lang.
+    Returns False if the language pair does not exist or init fails."""
+    global argos_from_lang, argos_to_lang
+    try:
+        from argostranslate import package, translate
+
+        installed_languages = translate.get_installed_languages()
+        from_lang = next((l for l in installed_languages if l.code == "en"), None)
+        to_lang = next((l for l in installed_languages if l.code == target_lang), None)
+
+        if not from_lang or not to_lang:
+            print(f"Installing EN -> {target_lang} models...")
+            package.update_package_index()
+            available = package.get_available_packages()
+            pkg = next((p for p in available if p.from_code == "en" and p.to_code == target_lang), None)
+
+            # Language pair does not exist in Argos
+            if pkg is None:
+                print(f"\u26A0 Language pair EN -> {target_lang} does not exist in Argos")
+                return False
+
+            package.install_package_for_language_pair("en", target_lang)
+            # Reload installed languages
+            installed_languages = translate.get_installed_languages()
+            from_lang = next(l for l in installed_languages if l.code == "en")
+            to_lang = next(l for l in installed_languages if l.code == target_lang)
+
+        argos_from_lang, argos_to_lang = from_lang, to_lang
+        print(f"\u2713 Argostranslate ready (EN -> {target_lang.upper()})")
+        return True
+    except Exception as e:
+        print(f"\u26A0 Argostranslate init failed for {target_lang}: {e}")
+        return False
+
+def init_deepl(target_lang: str) -> bool:
+    """Initialize DeepL translator. Returns True if ready, False on failure."""
+    global deepL_translator
+    if not CONFIG['deepl_key'] or CONFIG['deepl_key'] == 'None' or CONFIG['deepl_key'] == '':
+        print("\u2717 DeepL API key is required in config.ini")
+        return False
+
+    try:
+        import deepl
+    except ImportError:
+        print("\u2717 DeepL module is not installed (pip install deepl)")
+        return False
+
+    try:
+        deepL_translator = deepl.Translator(CONFIG['deepl_key'])
+        print(f"\u2713 DeepL ready (EN -> {target_lang.upper()})")
+        return True
+    except deepl.exceptions.AuthorizationException:
+        print("\u2717 DeepL API key is invalid")
+        return False
+    except Exception as e:
+        print(f"\u2717 DeepL init failed: {e}")
+        return False
+
+def init_lindat(target_lang: str) -> bool:
+    """Initialize LINDAT translation service. Returns True if ready, False on failure."""
+    global lindat_session
+    try:
+        import requests
+        lindat_session = requests.Session()
+
+        # Test the connection by getting available models
+        models_url = f"{CONFIG['lindat_endpoint']}/models/"
+        response = lindat_session.get(models_url)
+
+        if response.status_code != 200:
+            print(f"\u2717 LINDAT API connection failed with status {response.status_code}")
+            return False
+
+        # Check if the model for EN -> target_lang exists
+        model_name = f"en-{target_lang}"
+        model_exists = model_name in response.text
+
+        if not model_exists:
+            print(f"\u26A0 Warning: Model {model_name} may not be available on LINDAT")
+            print(f"   Available models: {response.text[:500]}...")
+
+        print(f"\u2713 LINDAT ready (EN -> {target_lang.upper()})")
+        return True
+    except Exception as e:
+        print(f"\u2717 LINDAT init failed: {e}")
+        return False
+
+def init_apertium(target_lang: str) -> bool:
+    """Initialize Apertium translation service. Returns True if ready, False on failure."""
+    global apertium_session
+    try:
+        import requests
+        apertium_session = requests.Session()
+
+        # Test the connection by listing available pairs
+        list_url = "https://apertium.org/apy/listPairs"
+        response = apertium_session.get(list_url, verify=False, timeout=10)
+
+        if response.status_code != 200:
+            print(f"\u2717 Apertium API connection failed with status {response.status_code}")
+            return False
+
+        # Check if the pair for EN -> target_lang exists
+        source_3letter = get_apertium_lang_code('en')
+        target_3letter = get_apertium_lang_code(target_lang)
+        pair_exists = f'"sourceLanguage": "{source_3letter}", "targetLanguage": "{target_3letter}"' in response.text
+
+        if not pair_exists:
+            print(f"\u26A0 Warning: Language pair {source_3letter}-{target_3letter} may not be available on Apertium")
+            print("   You can check available pairs at: https://apertium.org/apy/listPairs")
+
+        print(f"\u2713 Apertium ready (EN -> {target_lang.upper()})")
+        return True
+    except Exception as e:
+        print(f"\u2717 Apertium init failed: {e}")
+        return False
+
+# ======================
+# TRANSLATION
+# ======================
+def translate(text: str, target_lang: str) -> str:
+    """Translate text using the configured provider. Returns the source text on error."""
+    if not text or not text.strip():
+        return text
+
+    try:
+        provider = CONFIG['provider']
+        if provider == 'deepl':
+            result = deepL_translator.translate_text(text, target_lang=target_lang)
+            return result.text
+        elif provider == 'lindat':
+            return translate_with_lindat(text, target_lang)
+        elif provider == 'apertium':
+            return translate_with_apertium(text, target_lang)
+        else:
+            return argos_from_lang.get_translation(argos_to_lang).translate(text)
+    except Exception as e:
+        print(f"\u26A0 Translation error: {e}")
+        return text
+
+def translate_with_lindat(text: str, target_lang: str) -> str:
+    """Translate text using LINDAT API"""
+    import requests
+
+    model_name = f"en-{target_lang}"
+    url = f"{CONFIG['lindat_endpoint']}/models/{model_name}"
+
+    try:
+        response = lindat_session.post(url, data={'input_text': text}, timeout=30)
+        response.raise_for_status()
+        # Strip whitespace and newlines from response
+        result = response.text.strip()
+        # Ensure proper UTF-8 encoding
+        return result.encode('utf-8', 'ignore').decode('utf-8')
+    except requests.exceptions.RequestException:
+        # Try with source and target parameters as fallback
+        try:
+            url = f"{CONFIG['lindat_endpoint']}/languages/"
+            response = lindat_session.post(url, data={
+                'input_text': text,
+                'src': 'en',
+                'tgt': target_lang
+            }, timeout=30)
+            response.raise_for_status()
+            result = response.text.strip()
+            return result.encode('utf-8', 'ignore').decode('utf-8')
+        except requests.exceptions.RequestException as e2:
+            print(f"\u26A0 LINDAT translation error: {e2}")
+            return text
+
+def translate_with_apertium(text: str, target_lang: str) -> str:
+    """Translate text using Apertium API"""
+    import requests
+    import json
+
+    source_3letter = get_apertium_lang_code('en')
+    target_3letter = get_apertium_lang_code(target_lang)
+    langpair = f"{source_3letter}|{target_3letter}"
+
+    url = CONFIG['apertium_endpoint']
+
+    try:
+        response = apertium_session.get(url, params={
+            'langpair': langpair,
+            'q': text
+        }, verify=False, timeout=30)
+        response.raise_for_status()
+
+        # Parse JSON response
+        data = json.loads(response.text)
+        if data.get('responseStatus') == 200:
+            translated_text = data.get('responseData', {}).get('translatedText', text)
+            # Clean up the result
+            return translated_text.strip()
+        else:
+            print(f"\u26A0 Apertium API error: {data.get('message', 'Unknown error')}")
+            return text
+    except requests.exceptions.RequestException as e:
+        print(f"\u26A0 Apertium translation error: {e}")
+        return text
+    except json.JSONDecodeError as e:
+        print(f"\u26A0 Apertium JSON decode error: {e}")
+        return text
