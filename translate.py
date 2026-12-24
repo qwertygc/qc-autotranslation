@@ -15,7 +15,6 @@ USAGE:
 """
 
 import argparse
-import re
 import time
 from pathlib import Path
 from typing import Optional
@@ -65,12 +64,7 @@ def list_available_languages(directory: Path, extensions: list = [".po", ".ts"])
 # Placeholders must reach the translated file unchanged.
 # Sent as-is to the engine, their content gets translated too ("{name}" -> "{namn}").
 # They are swapped for opaque sentinels before translation and restored afterwards.
-# Covers QualCoder "{name}"/"{0}", Qt "%1"/"%2" and printf "%s", "%(name)s", "%.2f".
-PLACEHOLDER_RE = re.compile(
-    r'\{[^{}]*\}'
-    r'|%\([^)]+\)\w'
-    r'|%-?\d*(\.\d+)?\w'
-)
+PLACEHOLDER_RE = translation_common.PLACEHOLDER_RE
 SENTINEL_START = '\ue000'
 SENTINEL_END = '\ue001'
 
@@ -104,27 +98,6 @@ def translate_text(text: str, context: Optional[str] = None) -> str:
     translated = translation_common.translate(protected, TARGET_LANG, context=context)
     restored = restore_placeholders(translated, placeholders)
     return restored if restored is not None else text
-
-def po_entry_context(entry) -> str:
-    """Build translation context from PO translator/extracted comments and code references"""
-    parts = []
-    if entry.tcomment:
-        parts.append(f"Translator comment: {entry.tcomment}")
-    if entry.comment:
-        parts.append(f"Code comment: {entry.comment}")
-    if entry.occurrences:
-        refs = ', '.join(f'{file}:{line}' if line else file for file, line in entry.occurrences)
-        parts.append(f"Code references: {refs}")
-    return '; '.join(parts)
-
-def ts_message_context(message) -> Optional[str]:
-    """Build translation context from the TS context name (UI section)"""
-    context = message.find_parent('context')
-    if context:
-        name = context.find('name')
-        if name and name.text:
-            return f"UI section: {name.text}"
-    return None
 
 def entry_has_translation(entry) -> bool:
     """Check whether an entry already has a translation (plural-aware)"""
@@ -228,7 +201,7 @@ def process_po_file() -> int:
             # For translation, use the stripped msgid
             text = entry.msgid.strip() if entry.msgid else ""
             if text:
-                context = po_entry_context(entry)
+                context = translation_common.po_entry_context(entry)
                 new_translation = translate_text(text, context=context)
                 time.sleep(SLEEP_TIME)
                 if new_translation and new_translation != text:
@@ -340,7 +313,7 @@ def process_ts_file() -> int:
             if should_translate:
                 text = source_text.strip()
                 if text:
-                    new_translation = translate_text(text, context=ts_message_context(message))
+                    new_translation = translate_text(text, context=translation_common.ts_message_context(message))
                     if new_translation and new_translation != text:
                         translation.string = new_translation
                         message['type'] = 'unfinished'  # <-- MARQUE COMME UNFINISHED

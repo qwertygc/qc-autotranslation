@@ -8,6 +8,7 @@ language) and then rely on init_provider() and translate().
 
 import configparser
 import logging
+import re
 from typing import Optional
 
 # Suppress Argostranslate warnings
@@ -88,6 +89,21 @@ LANG_CODE_MAP = {
 def get_apertium_lang_code(lang_2letter: str) -> str:
     """Convert 2-letter language code to 3-letter Apertium code"""
     return LANG_CODE_MAP.get(lang_2letter.lower(), lang_2letter)
+
+# ======================
+# PLACEHOLDERS
+# ======================
+# Placeholders must reach the translated file unchanged. Covers QualCoder
+# "{name}"/"{0}", Qt "%1"/"%2" and printf "%s", "%(name)s", "%.2f".
+PLACEHOLDER_RE = re.compile(
+    r'\{[^{}]*\}'
+    r'|%\([^)]+\)\w'
+    r'|%-?\d*(\.\d+)?\w'
+)
+
+def find_placeholders(text: str) -> list:
+    """Return the sorted list of placeholders found in text"""
+    return sorted(match.group(0) for match in PLACEHOLDER_RE.finditer(text))
 
 # ======================
 # PROVIDER STATE
@@ -401,3 +417,78 @@ def translate_with_mistral(text: str, target_lang: str, context: Optional[str] =
     except (ValueError, KeyError, IndexError) as e:
         print(f"\u26A0 Mistral API error: {e}")
         return text
+
+# ======================
+# ENTRY CONTEXT (PO/TS)
+# ======================
+# Context extracted from translation files, sent to LLM providers as extra
+# information for translation and quality review.
+
+def po_entry_context(entry) -> str:
+    """Build context from PO translator/extracted comments and code references"""
+    parts = []
+    if entry.tcomment:
+        parts.append(f"Translator comment: {entry.tcomment}")
+    if entry.comment:
+        parts.append(f"Code comment: {entry.comment}")
+    if entry.occurrences:
+        refs = ', '.join(f'{file}:{line}' if line else file for file, line in entry.occurrences)
+        parts.append(f"Code references: {refs}")
+    return '; '.join(parts)
+
+def ts_message_context(message) -> Optional[str]:
+    """Build context from the TS context name (UI section)"""
+    context = message.find_parent('context')
+    if context:
+        name = context.find('name')
+        if name and name.text:
+            return f"UI section: {name.text}"
+    return None
+
+# ======================
+# QUALITY REVIEW (Mistral as a judge)
+# ======================
+def judge_translation(source: str, translation: str, target_lang: str, context: Optional[str] = None) -> dict:
+    """Ask Mistral to review a translation against its source.
+    Returns {'status': 'ok'|'issue'|'error', 'issues': [descriptions]}.
+    Placeholders and formatting are checked separately by find_placeholders()."""
+    import requests
+    import json
+
+    system_prompt = (
+        "You are a translation quality reviewer for software localization.\n"
+        "Compare the source text and its translation and reply with JSON only, in this exact format:\n"
+        '{"status": "ok" or "issue", "issues": ["description of each problem"]}.\n'
+        "Check for: omitted or added content, wrong meaning, inconsistent terminology "
+        "(if a glossary is provided), inappropriate register or tone, unnatural phrasing.\n"
+        "Placeholders and formatting are checked separately: do not report them.\n"
+        'If the translation is correct, reply: {"status": "ok", "issues": []}.'
+    )
+    user_content = f"Source: {source}\n\nTranslation ({target_lang}): {translation}"
+    if context:
+        user_content += f"\n\nContext: {context}"
+    glossary = CONFIG.get('mistral_glossary', '')
+    if glossary:
+        user_content += f"\n\nTerminology (source = target):\n{glossary}"
+
+    try:
+        response = mistral_session.post(CONFIG['mistral_endpoint'], json={
+            'model': CONFIG['mistral_model'],
+            'temperature': 0,
+            'response_format': {'type': 'json_object'},
+            'messages': [
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_content},
+            ],
+        }, timeout=60)
+        response.raise_for_status()
+        data = response.json()
+        verdict = json.loads(data['choices'][0]['message']['content'])
+        status = verdict.get('status')
+        if status not in ('ok', 'issue'):
+            raise ValueError(f'Unexpected status: {status}')
+        return {'status': status, 'issues': verdict.get('issues') or []}
+    except requests.exceptions.RequestException as e:
+        return {'status': 'error', 'issues': [f'Mistral request error: {e}']}
+    except (ValueError, KeyError, IndexError) as e:
+        return {'status': 'error', 'issues': [f'Mistral response error: {e}']}
