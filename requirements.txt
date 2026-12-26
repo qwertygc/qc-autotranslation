@@ -1,8 +1,5 @@
 requests
 polib
 beautifulsoup4
-tqdm
-argostranslate
 lxml
-deepL
-pyinstaller
+tqdm
