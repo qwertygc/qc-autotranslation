@@ -233,7 +233,11 @@ def init_argos(target_lang: str) -> bool:
     global argos_from_lang, argos_to_lang
     try:
         from argostranslate import package, translate
+    except ImportError:
+        print("Argostranslate module is not installed (pip install argostranslate)")
+        return False
 
+    try:
         installed_languages = translate.get_installed_languages()
         from_lang = next((l for l in installed_languages if l.code == "en"), None)
         to_lang = next((l for l in installed_languages if l.code == target_lang), None)
