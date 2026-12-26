@@ -5,13 +5,18 @@ Supports DeepL, Argostranslate, LINDAT, Apertium, and Mistral, configured via co
 Both scripts call configure() at startup (and translate.py again for each
 language) and then rely on init_provider() and translate().
 
-Successful translations are cached in memory (per provider, text, language and
-context) so repeated strings trigger a single provider call. Failed calls are
-retried with exponential backoff before giving up and returning the source text.
+Successful translations are cached in memory and in a JSON file (cache_file in
+config.ini, translation_cache.json by default) so repeated strings trigger a
+single provider call, even across runs. Failed calls are retried with exponential
+backoff before giving up and returning the source text.
 """
 
+import atexit
 import configparser
+import hashlib
+import json
 import logging
+import os
 import re
 import time
 from typing import Optional
@@ -28,6 +33,7 @@ CONFIG = {
     'deepl_endpoint': 'https://api-free.deepl.com/v2/translate',
     'lindat_endpoint': 'https://lindat.mff.cuni.cz/services/translation/api/v2',
     'apertium_endpoint': 'https://apertium.org/apy/translate',
+    'cache_file': 'translation_cache.json',
     'mistral_key': '',
     'mistral_model': 'mistral-small-latest',
     'mistral_endpoint': 'https://api.mistral.ai/v1/chat/completions',
@@ -50,6 +56,7 @@ def load_config(config_path: str) -> dict:
         'deepl_endpoint': config.get('translation', 'deepl_endpoint', fallback=CONFIG['deepl_endpoint']).strip(),
         'lindat_endpoint': config.get('translation', 'lindat_endpoint', fallback=CONFIG['lindat_endpoint']).strip(),
         'apertium_endpoint': config.get('translation', 'apertium_endpoint', fallback=CONFIG['apertium_endpoint']).strip(),
+        'cache_file': config.get('translation', 'cache_file', fallback=CONFIG['cache_file']).strip(),
         'mistral_key': config.get('translation', 'mistral_key', fallback='').strip(),
         'mistral_model': config.get('translation', 'mistral_model', fallback='mistral-small-latest').strip(),
         'mistral_endpoint': config.get('translation', 'mistral_endpoint', fallback=CONFIG['mistral_endpoint']).strip(),
@@ -62,8 +69,7 @@ def configure(values: dict) -> None:
     """Update provider settings, e.g. after reloading config.ini for each language"""
     CONFIG.update(values)
     _load_mistral_prompt_files()
-    # Prompt files (glossary, examples) may have changed: drop cached translations
-    translation_cache.clear()
+    _setup_cache()
 
 def _load_mistral_prompt_files() -> None:
     """Load optional Mistral prompt files (extra instructions, glossary, examples)"""
@@ -125,15 +131,80 @@ mistral_session = None
 # ======================
 # CACHE AND RETRY
 # ======================
-# Successful translations are cached for the whole run; configure() clears the
-# cache. last_call_cached tells callers whether the last translate() call was
-# served from the cache, so they can skip their delay between provider calls.
+# Translations are cached in memory and, unless cache_file is empty, in a JSON
+# file so that repeated strings trigger a single provider call even across runs.
+# The cache key covers the provider, text, language, Mistral context and a
+# fingerprint of the Mistral model and prompt files: editing the glossary or
+# examples invalidates old entries instead of serving stale translations.
+# last_call_cached tells callers whether the last translate() call was served
+# from the cache, so they can skip their delay between provider calls.
 translation_cache = {}
 last_call_cached = False
+_cache_file = None  # path of the persistent cache, None when disabled
+_cache_dirty = 0    # new entries since the last save
 
 MAX_RETRIES = 3
 RETRY_BACKOFF_SECONDS = 2.0
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+CACHE_SAVE_EVERY = 25  # new entries between two saves to disk
+
+def _setup_cache() -> None:
+    """Load the persistent cache designated by the cache_file setting.
+    Does nothing when the setting did not change since the previous call."""
+    global _cache_file
+    path = CONFIG.get('cache_file', '').strip() or None
+    if path == _cache_file:
+        return
+    _save_cache()
+    _cache_file = path
+    translation_cache.clear()
+    if path and os.path.exists(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                translation_cache.update(data)
+        except (OSError, ValueError):
+            print(f"Warning: could not read cache file, starting empty: {path}")
+
+def _cache_key(text: str, target_lang: str, context: Optional[str]) -> str:
+    """Build the cache key. Mistral entries also depend on the context and on a
+    fingerprint of the model and prompt files, other providers ignore them."""
+    provider = CONFIG['provider']
+    if provider == 'mistral':
+        fingerprint_source = '\n'.join([CONFIG['mistral_model'],
+                                        CONFIG.get('mistral_extra', ''),
+                                        CONFIG.get('mistral_glossary', ''),
+                                        CONFIG.get('mistral_examples', '')])
+        fingerprint = hashlib.sha1(fingerprint_source.encode('utf-8')).hexdigest()
+        return json.dumps([provider, text, target_lang, context or '', fingerprint])
+    return json.dumps([provider, text, target_lang])
+
+def _save_cache() -> None:
+    """Write new cache entries to disk atomically. No-op when persistence is
+    disabled or when there is nothing new to save."""
+    global _cache_dirty
+    if not _cache_file or not _cache_dirty:
+        return
+    tmp_path = _cache_file + '.tmp'
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(translation_cache, f, ensure_ascii=False)
+        os.replace(tmp_path, _cache_file)
+        _cache_dirty = 0
+    except OSError as e:
+        print(f"Warning: could not write cache file {_cache_file}: {e}")
+
+def _on_cache_write() -> None:
+    """Record a new entry and persist it regularly and at interpreter exit"""
+    global _cache_dirty
+    if not _cache_file:
+        return
+    _cache_dirty += 1
+    if _cache_dirty >= CACHE_SAVE_EVERY:
+        _save_cache()
+
+atexit.register(_save_cache)
 
 # ======================
 # PROVIDER INITIALIZATION
@@ -335,14 +406,13 @@ def _is_retryable(error: Exception) -> bool:
 
 def translate(text: str, target_lang: str, context: Optional[str] = None) -> str:
     """Translate text using the configured provider. Returns the source text on
-    error after retries. Successful translations are cached; the optional
-    context is only used by LLM providers (e.g. Mistral)."""
+    error after retries. Successful translations are cached in memory and on
+    disk; the optional context is only used by LLM providers (e.g. Mistral)."""
     global last_call_cached
     if not text or not text.strip():
         return text
 
-    provider = CONFIG['provider']
-    cache_key = (provider, text, target_lang, context if provider == 'mistral' else '')
+    cache_key = _cache_key(text, target_lang, context)
     if cache_key in translation_cache:
         last_call_cached = True
         return translation_cache[cache_key]
@@ -358,6 +428,7 @@ def translate(text: str, target_lang: str, context: Optional[str] = None) -> str
             print(f"Translation error: {e}")
             return text
         translation_cache[cache_key] = result
+        _on_cache_write()
         return result
     return text
 
