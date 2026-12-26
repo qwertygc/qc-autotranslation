@@ -4,11 +4,16 @@ Shared translation provider logic for translate.py and translate_md.py.
 Supports DeepL, Argostranslate, LINDAT, Apertium, and Mistral, configured via config.ini.
 Both scripts call configure() at startup (and translate.py again for each
 language) and then rely on init_provider() and translate().
+
+Successful translations are cached in memory (per provider, text, language and
+context) so repeated strings trigger a single provider call. Failed calls are
+retried with exponential backoff before giving up and returning the source text.
 """
 
 import configparser
 import logging
 import re
+import time
 from typing import Optional
 
 # Suppress Argostranslate warnings
@@ -57,6 +62,8 @@ def configure(values: dict) -> None:
     """Update provider settings, e.g. after reloading config.ini for each language"""
     CONFIG.update(values)
     _load_mistral_prompt_files()
+    # Prompt files (glossary, examples) may have changed: drop cached translations
+    translation_cache.clear()
 
 def _load_mistral_prompt_files() -> None:
     """Load optional Mistral prompt files (extra instructions, glossary, examples)"""
@@ -114,6 +121,19 @@ deepL_translator = None
 lindat_session = None
 apertium_session = None
 mistral_session = None
+
+# ======================
+# CACHE AND RETRY
+# ======================
+# Successful translations are cached for the whole run; configure() clears the
+# cache. last_call_cached tells callers whether the last translate() call was
+# served from the cache, so they can skip their delay between provider calls.
+translation_cache = {}
+last_call_cached = False
+
+MAX_RETRIES = 3
+RETRY_BACKOFF_SECONDS = 2.0
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 # ======================
 # PROVIDER INITIALIZATION
@@ -233,7 +253,7 @@ def init_apertium(target_lang: str) -> bool:
 
         # Test the connection by listing available pairs
         list_url = "https://apertium.org/apy/listPairs"
-        response = apertium_session.get(list_url, verify=False, timeout=10)
+        response = apertium_session.get(list_url, timeout=10)
 
         if response.status_code != 200:
             print(f"\u2717 Apertium API connection failed with status {response.status_code}")
@@ -286,31 +306,63 @@ def init_mistral(target_lang: str) -> bool:
 # ======================
 # TRANSLATION
 # ======================
+def _translate_once(text: str, target_lang: str, context: Optional[str] = None) -> str:
+    """Single provider call. Raises on failure so translate() can retry."""
+    provider = CONFIG['provider']
+    if provider == 'deepl':
+        result = deepL_translator.translate_text(text, target_lang=target_lang)
+        return result.text
+    elif provider == 'lindat':
+        return translate_with_lindat(text, target_lang)
+    elif provider == 'apertium':
+        return translate_with_apertium(text, target_lang)
+    elif provider == 'mistral':
+        return translate_with_mistral(text, target_lang, context=context)
+    else:
+        return argos_from_lang.get_translation(argos_to_lang).translate(text)
+
+def _is_retryable(error: Exception) -> bool:
+    """Client errors (auth, bad request) fail fast instead of being retried"""
+    try:
+        import requests
+    except ImportError:
+        return True
+    if isinstance(error, requests.exceptions.HTTPError):
+        response = error.response
+        if response is not None:
+            return response.status_code in RETRYABLE_STATUS_CODES
+    return True
+
 def translate(text: str, target_lang: str, context: Optional[str] = None) -> str:
-    """Translate text using the configured provider. Returns the source text on error.
-    The optional context (PO comments, TS section, ...) is only used by LLM providers."""
+    """Translate text using the configured provider. Returns the source text on
+    error after retries. Successful translations are cached; the optional
+    context is only used by LLM providers (e.g. Mistral)."""
+    global last_call_cached
     if not text or not text.strip():
         return text
 
-    try:
-        provider = CONFIG['provider']
-        if provider == 'deepl':
-            result = deepL_translator.translate_text(text, target_lang=target_lang)
-            return result.text
-        elif provider == 'lindat':
-            return translate_with_lindat(text, target_lang)
-        elif provider == 'apertium':
-            return translate_with_apertium(text, target_lang)
-        elif provider == 'mistral':
-            return translate_with_mistral(text, target_lang, context=context)
-        else:
-            return argos_from_lang.get_translation(argos_to_lang).translate(text)
-    except Exception as e:
-        print(f"\u26A0 Translation error: {e}")
-        return text
+    provider = CONFIG['provider']
+    cache_key = (provider, text, target_lang, context if provider == 'mistral' else '')
+    if cache_key in translation_cache:
+        last_call_cached = True
+        return translation_cache[cache_key]
+    last_call_cached = False
+
+    for attempt in range(MAX_RETRIES):
+        try:
+            result = _translate_once(text, target_lang, context)
+        except Exception as e:
+            if attempt + 1 < MAX_RETRIES and _is_retryable(e):
+                time.sleep(RETRY_BACKOFF_SECONDS * (2 ** attempt))
+                continue
+            print(f"Translation error: {e}")
+            return text
+        translation_cache[cache_key] = result
+        return result
+    return text
 
 def translate_with_lindat(text: str, target_lang: str) -> str:
-    """Translate text using LINDAT API"""
+    """Translate text using LINDAT API. Raises on failure."""
     import requests
 
     model_name = f"en-{target_lang}"
@@ -319,29 +371,22 @@ def translate_with_lindat(text: str, target_lang: str) -> str:
     try:
         response = lindat_session.post(url, data={'input_text': text}, timeout=30)
         response.raise_for_status()
-        # Strip whitespace and newlines from response
-        result = response.text.strip()
-        # Ensure proper UTF-8 encoding
-        return result.encode('utf-8', 'ignore').decode('utf-8')
     except requests.exceptions.RequestException:
         # Try with source and target parameters as fallback
-        try:
-            url = f"{CONFIG['lindat_endpoint']}/languages/"
-            response = lindat_session.post(url, data={
-                'input_text': text,
-                'src': 'en',
-                'tgt': target_lang
-            }, timeout=30)
-            response.raise_for_status()
-            result = response.text.strip()
-            return result.encode('utf-8', 'ignore').decode('utf-8')
-        except requests.exceptions.RequestException as e2:
-            print(f"\u26A0 LINDAT translation error: {e2}")
-            return text
+        url = f"{CONFIG['lindat_endpoint']}/languages/"
+        response = lindat_session.post(url, data={
+            'input_text': text,
+            'src': 'en',
+            'tgt': target_lang
+        }, timeout=30)
+        response.raise_for_status()
+    # Strip whitespace and newlines from response
+    result = response.text.strip()
+    # Ensure proper UTF-8 encoding
+    return result.encode('utf-8', 'ignore').decode('utf-8')
 
 def translate_with_apertium(text: str, target_lang: str) -> str:
-    """Translate text using Apertium API"""
-    import requests
+    """Translate text using Apertium API. Raises on failure."""
     import json
 
     source_3letter = get_apertium_lang_code('en')
@@ -350,28 +395,18 @@ def translate_with_apertium(text: str, target_lang: str) -> str:
 
     url = CONFIG['apertium_endpoint']
 
-    try:
-        response = apertium_session.get(url, params={
-            'langpair': langpair,
-            'q': text
-        }, verify=False, timeout=30)
-        response.raise_for_status()
+    response = apertium_session.get(url, params={
+        'langpair': langpair,
+        'q': text
+    }, timeout=30)
+    response.raise_for_status()
 
-        # Parse JSON response
-        data = json.loads(response.text)
-        if data.get('responseStatus') == 200:
-            translated_text = data.get('responseData', {}).get('translatedText', text)
-            # Clean up the result
-            return translated_text.strip()
-        else:
-            print(f"\u26A0 Apertium API error: {data.get('message', 'Unknown error')}")
-            return text
-    except requests.exceptions.RequestException as e:
-        print(f"\u26A0 Apertium translation error: {e}")
-        return text
-    except json.JSONDecodeError as e:
-        print(f"\u26A0 Apertium JSON decode error: {e}")
-        return text
+    # Parse JSON response
+    data = json.loads(response.text)
+    if data.get('responseStatus') == 200:
+        # Clean up the result
+        return data.get('responseData', {}).get('translatedText', text).strip()
+    raise ValueError(f"Apertium API error: {data.get('message', 'Unknown error')}")
 
 def mistral_system_prompt(target_lang: str) -> str:
     """Build the Mistral system prompt, including optional instruction,
@@ -392,31 +427,22 @@ def mistral_system_prompt(target_lang: str) -> str:
     return prompt
 
 def translate_with_mistral(text: str, target_lang: str, context: Optional[str] = None) -> str:
-    """Translate text using Mistral chat completions"""
-    import requests
-
+    """Translate text using Mistral chat completions. Raises on failure."""
     user_content = text
     if context:
         user_content = f'Context: {context}\n\nText to translate: {text}'
 
-    try:
-        response = mistral_session.post(CONFIG['mistral_endpoint'], json={
-            'model': CONFIG['mistral_model'],
-            'temperature': 0.2,
-            'messages': [
-                {'role': 'system', 'content': mistral_system_prompt(target_lang)},
-                {'role': 'user', 'content': user_content},
-            ],
-        }, timeout=60)
-        response.raise_for_status()
-        data = response.json()
-        return data['choices'][0]['message']['content'].strip()
-    except requests.exceptions.RequestException as e:
-        print(f"\u26A0 Mistral translation error: {e}")
-        return text
-    except (ValueError, KeyError, IndexError) as e:
-        print(f"\u26A0 Mistral API error: {e}")
-        return text
+    response = mistral_session.post(CONFIG['mistral_endpoint'], json={
+        'model': CONFIG['mistral_model'],
+        'temperature': 0.2,
+        'messages': [
+            {'role': 'system', 'content': mistral_system_prompt(target_lang)},
+            {'role': 'user', 'content': user_content},
+        ],
+    }, timeout=60)
+    response.raise_for_status()
+    data = response.json()
+    return data['choices'][0]['message']['content'].strip()
 
 # ======================
 # ENTRY CONTEXT (PO/TS)

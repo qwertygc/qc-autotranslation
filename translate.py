@@ -203,12 +203,14 @@ def process_po_file() -> int:
             if text:
                 context = translation_common.po_entry_context(entry)
                 new_translation = translate_text(text, context=context)
-                time.sleep(SLEEP_TIME)
+                if not translation_common.last_call_cached:
+                    time.sleep(SLEEP_TIME)
                 if new_translation and new_translation != text:
                     if entry.msgid_plural:
                         plural_text = entry.msgid_plural.strip()
                         new_plural = translate_text(plural_text, context=context) if plural_text else new_translation
-                        time.sleep(SLEEP_TIME)
+                        if not translation_common.last_call_cached:
+                            time.sleep(SLEEP_TIME)
                         indices = sorted((str(k) for k in entry.msgstr_plural.keys()), key=int) or ['0', '1']
                         entry.msgstr_plural = {
                             key: new_translation if key == '0' else new_plural
@@ -318,7 +320,8 @@ def process_ts_file() -> int:
                         translation.string = new_translation
                         message['type'] = 'unfinished'  # <-- MARQUE COMME UNFINISHED
                         translated_count += 1
-                    time.sleep(SLEEP_TIME)
+                    if not translation_common.last_call_cached:
+                        time.sleep(SLEEP_TIME)
 
     with open(TS_OUTPUT, 'w', encoding='utf-8') as f:
         f.write(str(soup))
