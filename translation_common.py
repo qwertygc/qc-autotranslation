@@ -146,6 +146,9 @@ _cache_dirty = 0    # new entries since the last save
 MAX_RETRIES = 3
 RETRY_BACKOFF_SECONDS = 2.0
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+# Response shape or programming errors: retrying cannot succeed and only
+# wastes time with backoff delays
+NON_RETRYABLE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, IndexError)
 CACHE_SAVE_EVERY = 25  # new entries between two saves to disk
 
 def _setup_cache() -> None:
@@ -397,7 +400,10 @@ def _translate_once(text: str, target_lang: str, context: Optional[str] = None) 
         return argos_from_lang.get_translation(argos_to_lang).translate(text)
 
 def _is_retryable(error: Exception) -> bool:
-    """Client errors (auth, bad request) fail fast instead of being retried"""
+    """Network and server errors are retried; response shape errors and
+    client errors (auth, bad request) fail fast instead of being retried"""
+    if isinstance(error, NON_RETRYABLE_ERRORS):
+        return False
     try:
         import requests
     except ImportError:
@@ -479,8 +485,12 @@ def translate_with_apertium(text: str, target_lang: str) -> str:
     # Parse JSON response
     data = json.loads(response.text)
     if data.get('responseStatus') == 200:
+        translated = data.get('responseData', {}).get('translatedText', text)
+        if isinstance(translated, list):
+            # Keep the first translation when several are returned
+            translated = translated[0] if translated else text
         # Clean up the result
-        return data.get('responseData', {}).get('translatedText', text).strip()
+        return translated.strip()
     raise ValueError(f"Apertium API error: {data.get('message', 'Unknown error')}")
 
 def mistral_system_prompt(target_lang: str) -> str:
@@ -517,7 +527,12 @@ def translate_with_mistral(text: str, target_lang: str, context: Optional[str] =
     }, timeout=60)
     response.raise_for_status()
     data = response.json()
-    return data['choices'][0]['message']['content'].strip()
+    content = data['choices'][0]['message']['content']
+    if isinstance(content, list):
+        # Some models return the content as a list of text chunks
+        content = ''.join(chunk.get('text', '') for chunk in content
+                          if isinstance(chunk, dict))
+    return content.strip()
 
 # ======================
 # ENTRY CONTEXT (PO/TS)
@@ -584,7 +599,11 @@ def judge_translation(source: str, translation: str, target_lang: str, context: 
         }, timeout=60)
         response.raise_for_status()
         data = response.json()
-        verdict = json.loads(data['choices'][0]['message']['content'])
+        content = data['choices'][0]['message']['content']
+        if isinstance(content, list):
+            content = ''.join(chunk.get('text', '') for chunk in content
+                              if isinstance(chunk, dict))
+        verdict = json.loads(content)
         status = verdict.get('status')
         if status not in ('ok', 'issue'):
             raise ValueError(f'Unexpected status: {status}')
